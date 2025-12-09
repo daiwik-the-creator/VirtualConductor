@@ -26,6 +26,92 @@ torch.manual_seed(19990319)
 torch.cuda.manual_seed(19990319)
 np.random.seed(19990319)
 
+from scipy.signal import savgol_filter
+
+def compute_per_frame_weights(real_pos, epoch, total_epochs, args):
+    """
+    Computes per-frame weights based on acceleration energy.
+    real_pos: [B, T, J, C]
+    """
+    B, T, J, C = real_pos.shape
+    
+    # 1. Smoothing
+    # real_pos is [B, T, J, C]. We want to smooth along T (dim 1).
+    # usage: savgol_filter(x, window_length, polyorder, axis)
+    # We'll use window=9, polyorder=3.
+    # We move to CPU/numpy for scipy, then back to torch.
+    
+    real_pos_np = real_pos.detach().cpu().numpy()
+    
+    # Pad by replicating edge frames to handle boundaries better if needed, 
+    # but savgol_filter handles edges (default is 'interp', or we can specify 'nearest').
+    # User suggested: "Edge handling: pad by replicating edge frames (or let your smoother handle edges)."
+    # simpliest is let savgol handle it with mode='nearest' or default 'interp'.
+    # We will use mode='nearest' to be safe and simple equivalent to replicating edges.
+    
+    smoothed_pos = savgol_filter(real_pos_np, window_length=9, polyorder=3, axis=1, mode='nearest')
+    smoothed_pos = torch.from_numpy(smoothed_pos).to(real_pos.device).float()
+    
+    # 2. Compute acceleration
+    # dt = 1/30
+    dt = 1.0 / 30.0
+    
+    # Central difference: a(t) = (p(t+1) - 2p(t) + p(t-1)) / dt^2
+    # We can use torch slicing
+    p_tm1 = smoothed_pos[:, :-2, :, :]  # 0 to T-2
+    p_t   = smoothed_pos[:, 1:-1, :, :]  # 1 to T-1
+    p_tp1 = smoothed_pos[:, 2:,  :, :]  # 2 to T
+    
+    acc_interior = (p_tp1 - 2 * p_t + p_tm1) / (dt ** 2)
+    
+    # Handle edges: replicate a(1) and a(T-2)
+    # Indices in acc_interior: 0 corresponds to t=1. 
+    # So acc(0) is a(1).
+    first_acc = acc_interior[:, 0:1, :, :] 
+    last_acc = acc_interior[:, -1:, :, :]
+    
+    acc = torch.cat([first_acc, acc_interior, last_acc], dim=1)
+    
+    # 3. Reduce to scalar energy per frame
+    # E(b,t) = L2 norm over J and C
+    # acc shape: [B, T, J, C]
+    acc_flat = acc.view(B, T, -1) # [B, T, J*C]
+    E = torch.norm(acc_flat, p=2, dim=2) # [B, T]
+    
+    # 4. Robust normalization
+    # q95 over frames (and batch). 
+    # "For each batch ... compute q95"
+    q95 = torch.quantile(E, 0.95)
+    eps = 1e-8
+    q95 = torch.max(q95, torch.tensor(eps).to(E.device))
+    
+    E_norm = E / q95
+    
+    # 5. Map to weight
+    # w(b,t) = 1 + lambda_up * sigmoid( kappa * (E_norm - tau) )
+    # Warm ramp for lambda_up
+    
+    # Ramp over first 5% of epochs or first 5 epochs. 
+    # Let's say 5% of total epochs.
+    ramp_end = int(0.05 * total_epochs)
+    if ramp_end < 5: ramp_end = 5
+    
+    if epoch < ramp_end:
+        current_lambda = 0.5 * (epoch / float(ramp_end))
+    else:
+        current_lambda = 0.5
+        
+    kappa = 10.0
+    tau = 0.4
+    
+    w = 1.0 + current_lambda * torch.sigmoid(kappa * (E_norm - tau))
+    
+    w_max = 3.0
+    w = torch.clamp(w, max=w_max)
+    
+    return w, E_norm, q95, current_lambda
+
+
 
 def train(args):
     training_set = ConductorMotionDataset(sample_length=args.sample_length,
@@ -92,7 +178,49 @@ def train(args):
             optimizer_G.zero_grad()
             mse_loss = MSE(fake_motion, real_motion)
             Loss_adv = -torch.mean(D(fake_motion))
-            sync_loss = perceptual_loss(fake_motion, real_motion)
+            
+            # --- Weighted Sync Loss ---
+            # 1. Compute Weights
+            w, E_norm, q95, current_lambda = compute_per_frame_weights(real_motion, epoch, args.epoch_num, args)
+            
+            # 2. Extract Features
+            # perceptual_loss.motion_encoder is the M2SNet.motion_encoder (MotionEncoder_STGCN)
+            # We use features() to get the list of features.
+            # "Emotion encoder returns F_real and F_gen per-frame features: shapes [B, T, F]."
+            # Currently SyncLoss uses real_feature[-1] which is the output of the FC/Conv layers.
+            # Let's check what features() returns in MotionEncoder.py
+            # features() returns a list. The last element is output.transpose(1, 2).
+            # The output has shape [B, T, F] (after transpose).
+            
+            real_features_list = perceptual_loss.motion_encoder.features(real_motion)
+            fake_features_list = perceptual_loss.motion_encoder.features(fake_motion)
+            
+            F_real = real_features_list[-1] # [B, T, F]
+            F_gen = fake_features_list[-1]   # [B, T, F]
+            
+            # 3. Compute D(b,t) = ||F_real - F_gen||^2 (mean or sum over feature dim F)
+            # User said: "mean or sum over feature dim, consistent with existing implementation"
+            # Existing SyncLoss uses L1Loss. User says "Compute per-frame squared error".
+            # Let's use Sum or Mean over feature dim. 
+            # If we match MSELoss concept, it is mean.
+            # Let's use squared difference, then mean over feature dim.
+            
+            diff_sq = (F_real - F_gen) ** 2
+            D_bt = torch.mean(diff_sq, dim=2) # [B, T]
+            
+            # 4. Weighted sync loss per sample
+            # w has shape [B, T].
+            # numerator = sum_t ( w(b,t) * D(b,t) ) (assuming mask is all 1s as we don't have explicit mask passed)
+            
+            numerator = torch.sum(w * D_bt, dim=1) # [B]
+            denom = torch.sum(w, dim=1)            # [B]
+            
+            eps = 1e-8
+            S_w = numerator / torch.max(denom, torch.tensor(eps).to(denom.device)) # [B]
+            
+            # Final sync loss
+            S_w_mean = torch.mean(S_w)
+            sync_loss = S_w_mean
 
             Loss_G = args.w_mse * mse_loss + args.w_adv * Loss_adv + args.w_sync * sync_loss
             Loss_G.backward()
@@ -101,6 +229,21 @@ def train(args):
             ###############################################
             #                    Logging                  #
             ###############################################
+            
+            # New Logging
+            w_mean = torch.mean(w).item()
+            w_p95 = torch.quantile(w, 0.95).item()
+            E_norm_50 = torch.quantile(E_norm, 0.50).item()
+            E_norm_75 = torch.quantile(E_norm, 0.75).item()
+            E_norm_95 = torch.quantile(E_norm, 0.95).item()
+            
+            writer.add_scalars('M2SGAN_Weights/Mean', {'train': w_mean}, total_step)
+            writer.add_scalars('M2SGAN_Weights/P95', {'train': w_p95}, total_step)
+            writer.add_scalars('M2SGAN_Energy/Norm_P50', {'train': E_norm_50}, total_step)
+            writer.add_scalars('M2SGAN_Energy/Norm_P75', {'train': E_norm_75}, total_step)
+            writer.add_scalars('M2SGAN_Energy/Norm_P95', {'train': E_norm_95}, total_step)
+            writer.add_scalars('M2SGAN_Consistency/Weighted Sync Loss', {'train': sync_loss.item()}, total_step)
+            writer.add_scalars('M2SGAN_Weights/Lambda_Up', {'train': current_lambda}, total_step)
 
             W_dis = torch.mean(real_output_D).item() - torch.mean(fake_output_D).item()
             writer.add_scalars('M2SGAN_Realism/W_distance', {'train': W_dis}, total_step)
@@ -110,8 +253,8 @@ def train(args):
 
             writer.add_scalars('M2SGAN_Consistency/MSE Loss',
                                {'train': mse_loss.item()}, total_step)
-            writer.add_scalars('M2SGAN_Consistency/Perceptual Loss',
-                               {'train': sync_loss.item()}, total_step)
+            # writer.add_scalars('M2SGAN_Consistency/Perceptual Loss',
+            #                    {'train': sync_loss.item()}, total_step)
 
             writer.add_scalars('M2SGAN_Consistency/Rhythm Density Error (RDE)',
                                {'train': rhythm_density_error(real_motion, fake_motion)}, total_step)
@@ -119,9 +262,9 @@ def train(args):
                                {'train': strengh_contour_error(real_motion, fake_motion)}, total_step)
 
             pbar.set_description('Epoch: %d | step: %d | total step: %d '
-                                 '| MSE: %.5f | sync loss: %.5f | Wasserstein distance: %.5f'
+                                 '| MSE: %.5f | sync loss: %.5f | W_dis: %.5f | w_mean: %.2f'
                                  % (epoch, step, total_step,
-                                    mse_loss.item(), sync_loss.item(), W_dis))
+                                    mse_loss.item(), sync_loss.item(), W_dis, w_mean))
             total_step += 1
         torch.cuda.empty_cache()
         if epoch % args.evaluate_epoch == 0 or epoch == 0 or epoch == args.epoch_num:
