@@ -199,14 +199,11 @@ def train(args):
             F_gen = fake_features_list[-1]   # [B, T, F]
             
             # 3. Compute D(b,t) = ||F_real - F_gen||^2 (mean or sum over feature dim F)
-            # User said: "mean or sum over feature dim, consistent with existing implementation"
-            # Existing SyncLoss uses L1Loss. User says "Compute per-frame squared error".
-            # Let's use Sum or Mean over feature dim. 
-            # If we match MSELoss concept, it is mean.
-            # Let's use squared difference, then mean over feature dim.
+            # F_real/F_gen are [B, 64, T] (from features() appending output.transpose(1, 2))
+            # We want D(b,t), so we reduce over feature dim (dim 1).
             
             diff_sq = (F_real - F_gen) ** 2
-            D_bt = torch.mean(diff_sq, dim=2) # [B, T]
+            D_bt = torch.mean(diff_sq, dim=1) # [B, T]
             
             # 4. Weighted sync loss per sample
             # w has shape [B, T].

@@ -40,11 +40,12 @@ def verify():
     
     # Test loss logic simulation
     print("Testing Loss Logic Simulation...")
-    F_real = torch.randn(B, T, 64)
-    F_gen = torch.randn(B, T, 64)
+    # Features from MotionEncoder are [B, F, T] (transposed output)
+    F_real = torch.randn(B, 64, T)
+    F_gen = torch.randn(B, 64, T)
     
     diff_sq = (F_real - F_gen) ** 2
-    D_bt = torch.mean(diff_sq, dim=2) # [B, T]
+    D_bt = torch.mean(diff_sq, dim=1) # [B, T]
     
     numerator = torch.sum(w * D_bt, dim=1) # [B]
     denom = torch.sum(w, dim=1)            # [B]
