@@ -589,6 +589,50 @@ if __name__ == '__main__':
             plt.suptitle(sample_info)
             plt.show()
 
+            # Compute derivatives
+            velocity = np.diff(motion, axis=0)
+            acceleration = np.diff(velocity, axis=0)
+            jerk = np.diff(acceleration, axis=0)
+
+            # Velocity plot
+            plt.figure(figsize=(12, 6))
+            for kept in range(13):
+                for xy in range(2):
+                    plt.subplot(13, 2, kept * 2 + xy + 1)
+                    plt.plot(velocity[:, kept, xy], linewidth=0.5, label=kept_names[kept] + ' - ' + coordinate[xy])
+                    plt.legend(loc='upper right', fontsize=8)
+                    plt.xticks([])
+                    plt.yticks([])
+            plt.subplots_adjust(wspace=0, hspace=0, top=0.9, bottom=0.05)
+            plt.suptitle(f"{sample_info} - Velocity")
+            plt.show()
+
+            # Acceleration plot
+            plt.figure(figsize=(12, 6))
+            for kept in range(13):
+                for xy in range(2):
+                    plt.subplot(13, 2, kept * 2 + xy + 1)
+                    plt.plot(acceleration[:, kept, xy], linewidth=0.5, label=kept_names[kept] + ' - ' + coordinate[xy])
+                    plt.legend(loc='upper right', fontsize=8)
+                    plt.xticks([])
+                    plt.yticks([])
+            plt.subplots_adjust(wspace=0, hspace=0, top=0.9, bottom=0.05)
+            plt.suptitle(f"{sample_info} - Acceleration")
+            plt.show()
+
+            # Jerk plot
+            plt.figure(figsize=(12, 6))
+            for kept in range(13):
+                for xy in range(2):
+                    plt.subplot(13, 2, kept * 2 + xy + 1)
+                    plt.plot(jerk[:, kept, xy], linewidth=0.5, label=kept_names[kept] + ' - ' + coordinate[xy])
+                    plt.legend(loc='upper right', fontsize=8)
+                    plt.xticks([])
+                    plt.yticks([])
+            plt.subplots_adjust(wspace=0, hspace=0, top=0.9, bottom=0.05)
+            plt.suptitle(f"{sample_info} - Jerk")
+            plt.show()
+
             # ----- NEW: animated 2D skeleton viewer (and optional saver) -----
             vid_path = None
             if args.save_motion:

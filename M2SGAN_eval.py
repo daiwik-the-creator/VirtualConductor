@@ -141,19 +141,19 @@ class M2SGAN_Evaluator():
 if __name__ == '__main__':
 
     M2SNet = models.M2SNet.M2SNet().cuda()
-    M2SNet.load_state_dict(torch.load('checkpoints/M2SNet/_M2SNet_hard_Latest.pt'))
+    M2SNet.load_state_dict(torch.load('checkpoints/M2SNet/hard/M2SNet_last.pt'))
     M2SNet.eval()
     perceptual_loss = SyncLoss(M2SNet.motion_encoder)
     evaluator = M2SGAN_Evaluator()
 
-    exps = os.listdir('checkpoints/M2SGAN/Ablation')
+    exps = os.listdir('checkpoints/M2SGAN/hard_Wed-Nov-05_10-50-10/')
     for exp in exps:
         if exp == 'CNN-LSTM':
             continue
         writer = SummaryWriter(comment='_post_eval_' + exp)
-        G_ckpts = os.listdir('checkpoints/M2SGAN/Ablation/{}/Generator'.format(exp))
+        G_ckpts = os.listdir('checkpoints/M2SGAN/hard_Wed-Nov-05_10-50-10/{}/Generator'.format(exp))
         G_ckpts.sort(key=lambda x: int(x.split('_')[-2]))
-        D_ckpts = os.listdir('checkpoints/M2SGAN/Ablation/{}/Discriminator'.format(exp))
+        D_ckpts = os.listdir('checkpoints/M2SGAN/hard_Wed-Nov-05_10-50-10/{}/Discriminator'.format(exp))
         D_ckpts.sort(key=lambda x: int(x.split('_')[-2]))
         print(exp, G_ckpts)
         for i in range(len(G_ckpts)):

@@ -9,6 +9,8 @@ test/cache/*
 test/test_samples/*
 !test/test_samples/.gitkeep
 !test/test_samples/Beethoven Symphony 7.mp3
+dataset/*
+test/*
 
 # Editors
 .vscode/

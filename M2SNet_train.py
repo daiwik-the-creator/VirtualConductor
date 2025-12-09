@@ -141,7 +141,7 @@ if __name__ == '__main__':
     parser.add_argument('--testing_set', default='test')
     parser.add_argument('--testing_set_limit', default=None, help='using a subset of dataset')
 
-    parser.add_argument('--num_epoch', default=400, help='total epochs')
+    parser.add_argument('--num_epoch', default=400, type=int, help='total epochs')
     parser.add_argument('--evaluate_epoch', default=10, help='interval between evaluation')
 
     parser.add_argument('--batch_size', default=10, type=int, help='batch size')
