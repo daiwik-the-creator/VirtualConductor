@@ -1,3 +1,4 @@
+import argparse
 import time
 import os
 import tqdm
@@ -139,30 +140,43 @@ class M2SGAN_Evaluator():
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='M2SGAN Evaluation')
+    parser.add_argument('--mode', default='hard',
+                        help='specify the training mode. '
+                             '"easy": train with easy negatives (unstable). '
+                             '"hard": train with hard negatives (best). '
+                             '"super_hard": train with super-hard negatives. '
+                             '"hard_test": train on test set for Mean Perceptual Error (MPE)')
+    parser.add_argument('--M2SNet', default='checkpoints/M2SNet/hard/M2SNet_last.pt')
+    parser.add_argument('--dataset_dir', default='Dataset')
+    parser.add_argument('--testing_set', default='test')
+    parser.add_argument('--testing_set_limit', default=None, help='in: hours')
+    parser.add_argument('--sample_length', default=30, help='in: seconds')
+    
+    args = parser.parse_args()
 
     M2SNet = models.M2SNet.M2SNet().cuda()
-    M2SNet.load_state_dict(torch.load('checkpoints/M2SNet/hard/M2SNet_last.pt'))
+    M2SNet.load_state_dict(torch.load(args.M2SNet))
     M2SNet.eval()
     perceptual_loss = SyncLoss(M2SNet.motion_encoder)
-    evaluator = M2SGAN_Evaluator()
+    evaluator = M2SGAN_Evaluator(args)
 
-    exps = os.listdir('checkpoints/M2SGAN/hard_Wed-Nov-05_10-50-10/')
-    for exp in exps:
-        if exp == 'CNN-LSTM':
-            continue
-        writer = SummaryWriter(comment='_post_eval_' + exp)
-        G_ckpts = os.listdir('checkpoints/M2SGAN/hard_Wed-Nov-05_10-50-10/{}/Generator'.format(exp))
-        G_ckpts.sort(key=lambda x: int(x.split('_')[-2]))
-        D_ckpts = os.listdir('checkpoints/M2SGAN/hard_Wed-Nov-05_10-50-10/{}/Discriminator'.format(exp))
-        D_ckpts.sort(key=lambda x: int(x.split('_')[-2]))
-        print(exp, G_ckpts)
-        for i in range(len(G_ckpts)):
-            if i > len(G_ckpts) - 10:
-                epoch = int(G_ckpts[i].split('_')[-2])
-                global_step = int(G_ckpts[i].split('_')[-1].split('.')[0])
-                G = Generator().cuda()
-                G.load_state_dict(torch.load('checkpoints/M2SGAN/{}/Generator/{}'.format(exp, G_ckpts[i])))
-                D = Discriminator_1DCNN().cuda()
-                D.load_state_dict(torch.load('checkpoints/M2SGAN/{}/Discriminator/{}'.format(exp, D_ckpts[i])))
+    writer = SummaryWriter(comment='_eval_' + args.mode)
+    
+    G_path = 'checkpoints/M2SGAN/hard/M2SGAN_Generator_last.pt'
+    D_path = 'checkpoints/M2SGAN/hard/M2SGAN_Discriminator_last.pt'
 
-                evaluator.evaluate(G, D, perceptual_loss, writer, epoch, global_step, save_checkpoints=False)
+    if os.path.exists(G_path) and os.path.exists(D_path):
+        print(f'Loading checkpoints: {G_path}, {D_path}')
+        G = Generator().cuda()
+        G.load_state_dict(torch.load(G_path))
+        D = Discriminator_1DCNN().cuda()
+        D.load_state_dict(torch.load(D_path))
+
+        # We don't have epoch/step info in the filename for _last.pt, so using 0 or placeholders
+        epoch = 0 
+        global_step = 0
+        
+        evaluator.evaluate(G, D, perceptual_loss, writer, epoch, global_step, save_checkpoints=False)
+    else:
+        print(f"Checkpoints not found at {G_path} or {D_path}")

@@ -6,6 +6,9 @@ import torch
 from torch.utils.data import DataLoader
 
 from utils.dataset import ConductorMotionDataset
+import argparse
+import models.M2SNet
+from torch.utils.tensorboard import SummaryWriter
 from utils.train_utils import PairBuilder, plot_hidden_feature
 
 
@@ -113,3 +116,41 @@ class M2SNet_evaluator():
         torch.save(M2SNet.state_dict(), '{}/M2SNet_last.pt'.format(self.save_path))
 
         M2SNet.train()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='M2SNet Evaluation')
+
+    parser.add_argument('--mode', default='hard',
+                        help='specify the training mode. '
+                             '"easy": train with easy negatives (unstable). '
+                             '"hard": train with hard negatives (best). '
+                             '"super_hard": train with super-hard negatives. '
+                             '"hard_test": train on test set for Mean Perceptual Error (MPE)')
+
+    parser.add_argument('--dataset_dir', default='Dataset')
+    parser.add_argument('--testing_set', default='test')
+    parser.add_argument('--testing_set_limit', default=None, help='using a subset of dataset')
+
+    parser.add_argument('--sample_length', default=30, help='sample length before random sampling (in second)')
+    parser.add_argument('--clip_length', default=10, help='sampled pair length (in second)')
+    
+    args = parser.parse_args()
+
+    evaluator = M2SNet_evaluator(args)
+    writer = SummaryWriter(comment='_eval_' + args.mode)
+    
+    model_path = 'checkpoints/M2SNet/hard/M2SNet_last.pt'
+    
+    if os.path.exists(model_path):
+        print(f'Loading model: {model_path}')
+        M2SNet = models.M2SNet.M2SNet().cuda()
+        M2SNet.load_state_dict(torch.load(model_path))
+        
+        # We don't have epoch/step info in the filename for _last.pt, so using 0 or placeholders
+        epoch = 0
+        global_step = 0
+        
+        evaluator.evaluate(M2SNet, writer, epoch, global_step)
+    else:
+        print(f"Model not found at {model_path}")
