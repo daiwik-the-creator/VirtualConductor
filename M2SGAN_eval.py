@@ -163,7 +163,7 @@ if __name__ == '__main__':
 
     writer = SummaryWriter(comment='_eval_' + args.mode)
     
-    G_path = 'checkpoints/M2SGAN/hard/M2SGAN_Generator_last.pt'
+    G_path = 'checkpoints/M2SGAN/hard_Wed-Jan-21_13-53-39/M2SGAN_Generator_last.pt' # 'checkpoints/M2SGAN/hard/M2SGAN_Generator_last.pt'
     D_path = 'checkpoints/M2SGAN/hard/M2SGAN_Discriminator_last.pt'
 
     if os.path.exists(G_path) and os.path.exists(D_path):
