@@ -9,7 +9,7 @@ import torch.nn as nn
 import cv2
 import tqdm
 import librosa
-from moviepy.editor import VideoFileClip, AudioFileClip
+from moviepy import VideoFileClip, AudioFileClip
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from models.Generator import Generator
@@ -359,10 +359,10 @@ def generate_video_with_activity(
     audio = AudioFileClip(audio_path)
     
     min_duration = min(video.duration, audio.duration)
-    video = video.subclip(0, min_duration)
-    audio = audio.subclip(0, min_duration)
+    video = video.subclipped(0, min_duration)
+    audio = audio.subclipped(0, min_duration)
     
-    video = video.set_audio(audio)
+    video = video.with_audio(audio)
     
     final_path = os.path.join(output_dir, 'activity_video_final.mp4')
     video.write_videofile(final_path, codec='libx264', audio_codec='aac')
