@@ -1,0 +1,412 @@
+import os
+import sys
+import time
+import json
+import math
+import numpy as np
+import torch
+import torch.nn as nn
+import cv2
+import tqdm
+import librosa
+from moviepy.editor import VideoFileClip, AudioFileClip
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from models.Generator import Generator
+from ProspectiveCup.utils.music_utils import extract_mel_feature
+from ProspectiveCup.utils.motion_utils import vis_img, smooth_motion
+
+# ---------------------------------------------------------------------------
+# ICKAN Integration
+# ---------------------------------------------------------------------------
+# Add the ICKAN repo to the path so we can import its models directly.
+ICKAN_ROOT = os.path.join('C:', os.sep, 'ICKAN', 'ICKAN')
+sys.path.insert(0, ICKAN_ROOT)
+
+from models.conv_and_kan import ICKAN  # noqa: E402 (imported after sys.path patch)
+
+# Instrument classes – must match the order used during ICKAN training.
+ICKAN_CLASS_NAMES = [
+    'Piano', 'Violin', 'Guitar', 'Cello', 'Saxophone', 'Flute', 'Oboe',
+    'Clarinet', 'Trumpet', 'Trombone', 'French Horn', 'Double Bass',
+    'Harp', 'Harmonica', 'Accordion', 'Organ', 'Marimba', 'Vibraphone',
+    'Celesta', 'Xylophone'
+]
+
+# MFCC parameters – must match the AudioDataset_MFCC settings used during training.
+ICKAN_SAMPLE_RATE = 22050
+ICKAN_N_MELS      = 64        # n_mfcc
+ICKAN_N_FFT       = 1024
+ICKAN_HOP_LENGTH  = 512
+ICKAN_MAX_LENGTH  = 431       # time-axis length
+
+
+def load_ickan_model(checkpoint_path: str, device: torch.device) -> nn.Module:
+    """Load the ICKAN model from a checkpoint file.
+
+    Args:
+        checkpoint_path: Path to a ``checkpoint_epoch_N.pth`` file produced by
+            ``train_all_mfcc.py``.
+        device: Torch device to load the weights onto.
+
+    Returns:
+        Loaded, eval-mode ICKAN model.
+    """
+    model = ICKAN().to(device)
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    # Checkpoints saved by train_all_mfcc.py wrap state in a dict.
+    if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
+        model.load_state_dict(checkpoint['model_state_dict'])
+        print(f"  Loaded ICKAN checkpoint from epoch {checkpoint.get('epoch', '?')} "
+              f"(loss={checkpoint.get('loss', '?'):.4f})")
+    else:
+        # Bare state-dict fallback.
+        model.load_state_dict(checkpoint)
+        print("  Loaded ICKAN bare state-dict.")
+    model.eval()
+    return model
+
+
+def _audio_to_mfcc_tensor(waveform: np.ndarray, sr: int) -> torch.Tensor:
+    """Convert a raw waveform into the MFCC tensor expected by ICKAN.
+
+    Returns:
+        FloatTensor of shape ``[1, 1, n_mels, max_length]`` (batch=1, channel=1).
+    """
+    mfcc = librosa.feature.mfcc(
+        y=waveform,
+        sr=sr,
+        n_mfcc=ICKAN_N_MELS,
+        n_fft=ICKAN_N_FFT,
+        hop_length=ICKAN_HOP_LENGTH,
+    )
+    # Normalise (same as AudioDataset_MFCC)
+    mfcc = (mfcc - mfcc.mean()) / (mfcc.std() + 1e-8)
+
+    # Pad or trim to fixed length
+    if mfcc.shape[1] < ICKAN_MAX_LENGTH:
+        pad_width = ICKAN_MAX_LENGTH - mfcc.shape[1]
+        mfcc = np.pad(mfcc, ((0, 0), (0, pad_width)), mode='constant')
+    else:
+        mfcc = mfcc[:, :ICKAN_MAX_LENGTH]
+
+    # Shape: [1, n_mels, max_length] – add batch dim → [1, 1, n_mels, max_length]
+    tensor = torch.from_numpy(mfcc.astype(np.float32)).unsqueeze(0).unsqueeze(0)
+    return tensor
+
+
+def classify_instruments_ickan(
+    audio_path: str,
+    checkpoint_path: str,
+    window_sec: float = 1.0,
+    hop_sec: float = 0.5,
+    confidence_threshold: float = 0.3,
+) -> dict:
+    """Classify active instruments across an audio file using the trained ICKAN model.
+
+    The audio is divided into overlapping windows.  For each window, ICKAN
+    predicts the most-likely instrument.  Windows are then merged into
+    continuous activity intervals per instrument.
+
+    Args:
+        audio_path:           Path to the input audio file (mp3, wav, etc.)
+        checkpoint_path:      Path to the ICKAN checkpoint (``.pth``).
+        window_sec:           Duration (seconds) of each analysis window.
+        hop_sec:              Step between consecutive windows.
+        confidence_threshold: Minimum softmax probability to accept a prediction.
+
+    Returns:
+        Activity dict compatible with ``generate_video_with_activity``, e.g. ::
+
+            {
+                "Violin": [{"start": 0.0, "end": 2.5}, ...],
+                "Piano":  [{"start": 1.0, "end": 4.0}],
+                ...
+            }
+    """
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f'[ICKAN] Using device: {device}')
+
+    print(f'[ICKAN] Loading model from: {checkpoint_path}')
+    model = load_ickan_model(checkpoint_path, device)
+
+    print(f'[ICKAN] Loading audio: {audio_path}')
+    waveform, sr = librosa.load(audio_path, sr=ICKAN_SAMPLE_RATE)
+    total_duration = len(waveform) / sr
+    print(f'[ICKAN] Audio duration: {total_duration:.2f}s  |  SR: {sr}')
+
+    window_samples = int(window_sec * sr)
+    hop_samples    = int(hop_sec   * sr)
+
+    # ---- Sliding-window inference ----------------------------------------
+    # predictions: list of (start_sec, end_sec, class_name, confidence)
+    predictions = []
+
+    starts = range(0, len(waveform) - window_samples + 1, hop_samples)
+    print(f'[ICKAN] Running inference over {len(list(starts))} windows '
+          f'(window={window_sec}s, hop={hop_sec}s)…')
+
+    with torch.no_grad():
+        for start_sample in tqdm.tqdm(starts, desc='ICKAN classify'):
+            end_sample  = start_sample + window_samples
+            segment     = waveform[start_sample:end_sample]
+
+            mfcc_tensor = _audio_to_mfcc_tensor(segment, sr).to(device)
+            log_probs   = model(mfcc_tensor)          # [1, num_classes]
+            probs       = torch.softmax(log_probs, dim=-1)[0]
+
+            top_prob, top_idx = probs.max(0)
+            confidence = top_prob.item()
+            if confidence >= confidence_threshold:
+                class_name = ICKAN_CLASS_NAMES[top_idx.item()]
+                start_sec  = start_sample / sr
+                end_sec    = end_sample   / sr
+                predictions.append((start_sec, end_sec, class_name, confidence))
+
+    # ---- Merge consecutive windows into intervals -------------------------
+    # Build per-instrument list of (start, end) pairs and merge overlapping ones.
+    raw_intervals: dict[str, list] = {name: [] for name in ICKAN_CLASS_NAMES}
+    for start_sec, end_sec, inst, _ in predictions:
+        raw_intervals[inst].append((start_sec, end_sec))
+
+    def merge_intervals(intervals, gap_tolerance=0.1):
+        """Merge overlapping / near-adjacent intervals."""
+        if not intervals:
+            return []
+        sorted_ivs = sorted(intervals, key=lambda x: x[0])
+        merged = [list(sorted_ivs[0])]
+        for s, e in sorted_ivs[1:]:
+            if s <= merged[-1][1] + gap_tolerance:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return [{'start': round(s, 3), 'end': round(e, 3)} for s, e in merged]
+
+    activity_data = {}
+    for inst, intervals in raw_intervals.items():
+        merged = merge_intervals(intervals)
+        if merged:
+            activity_data[inst] = merged
+
+    print(f'[ICKAN] Detected instruments: {list(activity_data.keys())}')
+    return activity_data
+
+
+# ---------------------------------------------------------------------------
+# Visualisation helpers (unchanged)
+# ---------------------------------------------------------------------------
+
+def vis_motion_with_activity(motions, activity_data, fps=30, kp_score=None, save_path='../test/result', name='_[name]_'):
+    # motions [num_conductor, num_frame, 13, 2]
+    if kp_score is None:  # confidence
+        kp_score = np.zeros((motions[0].shape[0], 17))
+        kp_score[:, :13] = 1
+
+    window = 600
+    trace_len = 30
+    hand_traces = []
+    
+    # Ensure directory exists and the trailing path logic works
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    video_file = os.path.join(save_path, f"{name}.avi")
+    
+    wirter = cv2.VideoWriter(video_file, 0, cv2.VideoWriter_fourcc(*'XVID'), fps,
+                             (1 + len(motions) * window, window))
+
+    for i in range(len(motions)):
+        motions[i] *= window
+        motion = motions[i]
+        motion = smooth_motion(motion, kernel=19)
+        hand_trace = np.ones((motion.shape[0] + trace_len, 2, 2)) * -1
+        hand_trace[trace_len:, :, :] = motion[:, 9:11, :]
+        hand_traces.append(hand_trace)
+
+    for f in tqdm.tqdm(range(motions[0].shape[0])):
+        frame = np.ones((window, 1, 3), np.uint8) * 255
+        
+        # Calculate current time in seconds
+        current_time_sec = f / fps
+        
+        # Determine active instruments
+        active_instruments = []
+        for inst, intervals in activity_data.items():
+            for inter in intervals:
+                if inter['start'] <= current_time_sec <= inter['end']:
+                    active_instruments.append(inst.capitalize())
+                    break
+        
+        for i in range(len(motions)):
+            motion = motions[i]
+            background = np.ones((window, window, 3), np.uint8) * 255
+            img = vis_img(background, motion[f], kp_score[f], hand_traces[i][f:f + trace_len, :, :])
+            frame = np.concatenate((frame, img), axis=1)
+            
+        # Draw the text overlay on the combined frame
+        text = "Playing: " + ", ".join(active_instruments) if active_instruments else "Playing: None"
+        
+        # Put text in top left corner (on the white border/background)
+        cv2.putText(frame, text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 4)  # Outline
+        cv2.putText(frame, text, (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (200, 50, 50), 2)  # Fill
+        
+        wirter.write(frame)
+        
+    wirter.release()
+    cv2.destroyAllWindows()
+    return video_file
+
+
+# ---------------------------------------------------------------------------
+# Core pipeline
+# ---------------------------------------------------------------------------
+
+def generate_video_with_activity(
+    model_path: str,
+    audio_path: str,
+    output_dir: str,
+    ickan_checkpoint: str,
+    activity_path: str = None,
+    window_sec: float = 1.0,
+    hop_sec: float = 0.5,
+    confidence_threshold: float = 0.3,
+):
+    """Generate a conductor-motion video with instrument-activity overlay.
+
+    Activity data can be supplied either as a pre-computed JSON file
+    (``activity_path``) **or** inferred automatically by the ICKAN model
+    (``ickan_checkpoint``).  If both are provided, the pre-computed JSON takes
+    precedence.
+
+    Args:
+        model_path:            Path to the VirtualConductor Generator checkpoint.
+        audio_path:            Path to the input audio file.
+        output_dir:            Directory where output files are written.
+        ickan_checkpoint:      Path to the trained ICKAN ``.pth`` checkpoint.
+        activity_path:         (Optional) Pre-computed activity JSON.  When
+                               supplied, ICKAN inference is skipped.
+        window_sec:            ICKAN sliding-window duration in seconds.
+        hop_sec:               ICKAN sliding-window hop in seconds.
+        confidence_threshold:  Minimum softmax confidence to accept a prediction.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # ---- Step 1: obtain activity data -------------------------------------
+    if activity_path is not None and os.path.isfile(activity_path):
+        print(f'Loading activity data from {activity_path}…')
+        with open(activity_path, 'r') as f:
+            activity_data = json.load(f)
+    else:
+        print('No pre-computed activity JSON found – running ICKAN inference…')
+        activity_data = classify_instruments_ickan(
+            audio_path=audio_path,
+            checkpoint_path=ickan_checkpoint,
+            window_sec=window_sec,
+            hop_sec=hop_sec,
+            confidence_threshold=confidence_threshold,
+        )
+        # Save so it can be reused / inspected later
+        inferred_path = os.path.join(output_dir, 'activity_ickan.json')
+        with open(inferred_path, 'w') as f:
+            json.dump(activity_data, f, indent=2)
+        print(f'Activity data saved to: {inferred_path}')
+
+    # ---- Step 2: generate conductor motion --------------------------------
+    print('Loading Generator model…')
+    G = Generator().cuda()
+    G.load_state_dict(torch.load(model_path))
+    G.eval()
+    
+    name = os.path.basename(audio_path)
+    print(f'Extracting Mel spectrogram for {name}')
+    feature = extract_mel_feature(audio_path)
+    mel = torch.FloatTensor(feature).unsqueeze(0)
+    
+    print('Generating baseline motion…')
+    music_sr = 90
+    motion_fps = 30
+    motion_len = int(mel.size(1) / (music_sr / motion_fps)) + 1
+    motion = np.zeros([motion_len, 13, 2])
+    
+    global_limit = 60  # minutes
+    for split in range(min(global_limit, int(mel.size(1) / 60 / music_sr) + 1)):
+        start_idx = split * 60 * music_sr
+        end_idx   = (split + 1) * 60 * music_sr
+        if end_idx <= mel.shape[1]:
+            mel_step = mel[:, start_idx:end_idx, :]
+        else:
+            final_end = mel.shape[1] - mel.shape[1] % music_sr
+            mel_step  = mel[:, start_idx:final_end, :]
+            if final_end - start_idx < 5 * music_sr:
+                continue
+                
+        mel_step = mel_step.cuda()
+        noise = torch.randn([1, int(mel_step.size(1) / music_sr), 8]).cuda()
+        with torch.no_grad():
+            fake_step = G(mel_step, noise).cpu().numpy()[0]
+        
+        motion_start = split * 60 * motion_fps
+        motion[motion_start:motion_start + fake_step.shape[0], :, :] = fake_step
+
+    # ---- Step 3: render video with activity overlay ----------------------
+    print('Rendering video with activity overlay…')
+    saved_video_filename = 'activity_overlay_temp'
+    temp_video_path = vis_motion_with_activity(
+        [motion], activity_data, fps=motion_fps,
+        save_path=output_dir, name=saved_video_filename
+    )
+    
+    print('Adding audio track…')
+    video = VideoFileClip(temp_video_path)
+    audio = AudioFileClip(audio_path)
+    
+    min_duration = min(video.duration, audio.duration)
+    video = video.subclip(0, min_duration)
+    audio = audio.subclip(0, min_duration)
+    
+    video = video.set_audio(audio)
+    
+    final_path = os.path.join(output_dir, 'activity_video_final.mp4')
+    video.write_videofile(final_path, codec='libx264', audio_codec='aac')
+    
+    # Cleanup temp AVI
+    try:
+        os.remove(temp_video_path)
+    except Exception:
+        pass
+        
+    print(f'Finished! Video saved to: {final_path}')
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == '__main__':
+    # Ensure correct working directory context
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    
+    # ---- Paths ------------------------------------------------------------
+    model_path = 'checkpoints/M2SGAN/hard/M2SGAN_Generator_last.pt'
+    audio_path = 'ProspectiveCup/test/test_samples/Beethoven Symphony 7.mp3'
+    output_dir = 'ProspectiveCup/test/result/'
+
+    # Path to a trained ICKAN checkpoint (ICKAN_mfcc trained for 10 epochs).
+    # Adjust the epoch number to the best available checkpoint.
+    ickan_checkpoint = os.path.join(
+        'C:', os.sep, 'ICKAN', 'ICKAN',
+        'checkpoint', 'ICKAN_mfcc', 'checkpoint_epoch_10.pth'
+    )
+
+    # Set activity_path to a pre-computed JSON to skip ICKAN inference,
+    # or leave as None to run ICKAN automatically.
+    activity_path = None  # e.g. 'ProspectiveCup/test/result/activity.json'
+
+    generate_video_with_activity(
+        model_path=model_path,
+        audio_path=audio_path,
+        output_dir=output_dir,
+        ickan_checkpoint=ickan_checkpoint,
+        activity_path=activity_path,
+        window_sec=1.0,
+        hop_sec=0.5,
+        confidence_threshold=0.3,
+    )
