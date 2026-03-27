@@ -19,11 +19,9 @@ from ProspectiveCup.utils.motion_utils import vis_img, smooth_motion
 # ---------------------------------------------------------------------------
 # ICKAN Integration
 # ---------------------------------------------------------------------------
-# Add the ICKAN repo to the path so we can import its models directly.
-ICKAN_ROOT = os.path.join('C:', os.sep, 'ICKAN', 'ICKAN')
-sys.path.insert(0, ICKAN_ROOT)
-
-from models.conv_and_kan import ICKAN  # noqa: E402 (imported after sys.path patch)
+# NOTE: The ICKAN model is imported lazily inside classify_instruments_ickan()
+#       based on the `ickan_root` argument passed at runtime, so no path is
+#       hardcoded here.
 
 # Instrument classes – must match the order used during ICKAN training.
 ICKAN_CLASS_NAMES = [
@@ -41,17 +39,27 @@ ICKAN_HOP_LENGTH  = 512
 ICKAN_MAX_LENGTH  = 431       # time-axis length
 
 
-def load_ickan_model(checkpoint_path: str, device: torch.device) -> nn.Module:
+def load_ickan_model(checkpoint_path: str, device: torch.device, ickan_root: str) -> nn.Module:
     """Load the ICKAN model from a checkpoint file.
 
     Args:
         checkpoint_path: Path to a ``checkpoint_epoch_N.pth`` file produced by
             ``train_all_mfcc.py``.
         device: Torch device to load the weights onto.
+        ickan_root: Absolute path to the ICKAN repo root (the folder that
+            contains the ``models/`` sub-package).  Added to ``sys.path`` so
+            the ICKAN model class can be imported regardless of where the repo
+            lives on the current machine.
 
     Returns:
         Loaded, eval-mode ICKAN model.
     """
+    # Lazy path injection – only add once.
+    if ickan_root not in sys.path:
+        sys.path.insert(0, ickan_root)
+
+    from models.conv_and_kan import ICKAN  # noqa: E402
+
     model = ICKAN().to(device)
     checkpoint = torch.load(checkpoint_path, map_location=device)
     # Checkpoints saved by train_all_mfcc.py wrap state in a dict.
@@ -98,6 +106,7 @@ def _audio_to_mfcc_tensor(waveform: np.ndarray, sr: int) -> torch.Tensor:
 def classify_instruments_ickan(
     audio_path: str,
     checkpoint_path: str,
+    ickan_root: str,
     window_sec: float = 1.0,
     hop_sec: float = 0.5,
     confidence_threshold: float = 0.3,
@@ -128,7 +137,7 @@ def classify_instruments_ickan(
     print(f'[ICKAN] Using device: {device}')
 
     print(f'[ICKAN] Loading model from: {checkpoint_path}')
-    model = load_ickan_model(checkpoint_path, device)
+    model = load_ickan_model(checkpoint_path, device, ickan_root)
 
     print(f'[ICKAN] Loading audio: {audio_path}')
     waveform, sr = librosa.load(audio_path, sr=ICKAN_SAMPLE_RATE)
@@ -263,6 +272,7 @@ def generate_video_with_activity(
     model_path: str,
     audio_path: str,
     output_dir: str,
+    ickan_root: str,
     ickan_checkpoint: str,
     activity_path: str = None,
     window_sec: float = 1.0,
@@ -280,6 +290,8 @@ def generate_video_with_activity(
         model_path:            Path to the VirtualConductor Generator checkpoint.
         audio_path:            Path to the input audio file.
         output_dir:            Directory where output files are written.
+        ickan_root:            Path to the ICKAN repo root (folder containing
+                               ``models/conv_and_kan.py``).
         ickan_checkpoint:      Path to the trained ICKAN ``.pth`` checkpoint.
         activity_path:         (Optional) Pre-computed activity JSON.  When
                                supplied, ICKAN inference is skipped.
@@ -299,6 +311,7 @@ def generate_video_with_activity(
         activity_data = classify_instruments_ickan(
             audio_path=audio_path,
             checkpoint_path=ickan_checkpoint,
+            ickan_root=ickan_root,
             window_sec=window_sec,
             hop_sec=hop_sec,
             confidence_threshold=confidence_threshold,
@@ -381,32 +394,66 @@ def generate_video_with_activity(
 # ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
+    import argparse
+
     # Ensure correct working directory context
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    
-    # ---- Paths ------------------------------------------------------------
-    model_path = 'checkpoints/M2SGAN/hard/M2SGAN_Generator_last.pt'
-    audio_path = 'ProspectiveCup/test/test_samples/Beethoven Symphony 7.mp3'
-    output_dir = 'ProspectiveCup/test/result/'
 
-    # Path to a trained ICKAN checkpoint (ICKAN_mfcc trained for 10 epochs).
-    # Adjust the epoch number to the best available checkpoint.
-    ickan_checkpoint = os.path.join(
-        'C:', os.sep, 'ICKAN', 'ICKAN',
-        'checkpoint', 'ICKAN_mfcc', 'checkpoint_epoch_10.pth'
+    parser = argparse.ArgumentParser(
+        description='Generate a conductor-motion video with ICKAN instrument-activity overlay.'
     )
 
-    # Set activity_path to a pre-computed JSON to skip ICKAN inference,
-    # or leave as None to run ICKAN automatically.
-    activity_path = None  # e.g. 'ProspectiveCup/test/result/activity.json'
+    # --- required paths ---
+    parser.add_argument(
+        '--ickan-root', required=True,
+        help='Absolute path to the ICKAN repo root '
+             '(the folder that contains models/conv_and_kan.py). '
+             'Example: /home/user/ICKAN/ICKAN'
+    )
+    parser.add_argument(
+        '--ickan-checkpoint', required=True,
+        help='Path to the trained ICKAN .pth checkpoint file. '
+             'Example: /home/user/ICKAN/ICKAN/checkpoint/ICKAN_mfcc/checkpoint_epoch_10.pth'
+    )
+    parser.add_argument(
+        '--audio', required=True, dest='audio_path',
+        help='Path to the input audio file (mp3, wav, etc.).'
+    )
+    parser.add_argument(
+        '--model', required=True, dest='model_path',
+        help='Path to the VirtualConductor Generator checkpoint (.pt).'
+    )
+
+    # --- optional paths ---
+    parser.add_argument(
+        '--output-dir', default='output',
+        help='Directory where output files are written. Default: ./output'
+    )
+    parser.add_argument(
+        '--activity-json', default=None, dest='activity_path',
+        help='(Optional) Pre-computed activity JSON. '
+             'When supplied, ICKAN inference is skipped.'
+    )
+
+    # --- ICKAN inference tuning ---
+    parser.add_argument('--window-sec', type=float, default=1.0,
+                        help='ICKAN sliding-window duration in seconds. Default: 1.0')
+    parser.add_argument('--hop-sec', type=float, default=0.5,
+                        help='ICKAN sliding-window hop in seconds. Default: 0.5')
+    parser.add_argument('--confidence', type=float, default=0.3,
+                        dest='confidence_threshold',
+                        help='Min softmax confidence to accept a prediction. Default: 0.3')
+
+    args = parser.parse_args()
 
     generate_video_with_activity(
-        model_path=model_path,
-        audio_path=audio_path,
-        output_dir=output_dir,
-        ickan_checkpoint=ickan_checkpoint,
-        activity_path=activity_path,
-        window_sec=1.0,
-        hop_sec=0.5,
-        confidence_threshold=0.3,
+        model_path=args.model_path,
+        audio_path=args.audio_path,
+        output_dir=args.output_dir,
+        ickan_root=args.ickan_root,
+        ickan_checkpoint=args.ickan_checkpoint,
+        activity_path=args.activity_path,
+        window_sec=args.window_sec,
+        hop_sec=args.hop_sec,
+        confidence_threshold=args.confidence_threshold,
     )
