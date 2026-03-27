@@ -103,13 +103,20 @@ def _audio_to_mfcc_tensor(waveform: np.ndarray, sr: int) -> torch.Tensor:
     return tensor
 
 
+# The ICKAN model was trained on clips whose MFCC has ICKAN_MAX_LENGTH=431 frames.
+# Each frame spans HOP_LENGTH/SR = 512/22050 ≈ 23.2 ms, so the full clip is
+# 431 × 23.2 ms ≈ 10 seconds.  Using a shorter window leaves most of the tensor
+# zero-padded and causes the model to predict the same class on every window.
+_ICKAN_TRAINED_WINDOW_SEC: float = round(ICKAN_MAX_LENGTH * ICKAN_HOP_LENGTH / ICKAN_SAMPLE_RATE, 1)  # ≈ 10.0 s
+
+
 def classify_instruments_ickan(
     audio_path: str,
     checkpoint_path: str,
     ickan_root: str,
-    window_sec: float = 1.0,
-    hop_sec: float = 0.5,
-    confidence_threshold: float = 0.3,
+    window_sec: float = _ICKAN_TRAINED_WINDOW_SEC,
+    hop_sec: float = _ICKAN_TRAINED_WINDOW_SEC / 2,
+    confidence_threshold: float = 0.2,
 ) -> dict:
     """Classify active instruments across an audio file using the trained ICKAN model.
 
@@ -436,13 +443,20 @@ if __name__ == '__main__':
     )
 
     # --- ICKAN inference tuning ---
-    parser.add_argument('--window-sec', type=float, default=1.0,
-                        help='ICKAN sliding-window duration in seconds. Default: 1.0')
-    parser.add_argument('--hop-sec', type=float, default=0.5,
-                        help='ICKAN sliding-window hop in seconds. Default: 0.5')
-    parser.add_argument('--confidence', type=float, default=0.3,
-                        dest='confidence_threshold',
-                        help='Min softmax confidence to accept a prediction. Default: 0.3')
+    parser.add_argument(
+        '--window-sec', type=float, default=_ICKAN_TRAINED_WINDOW_SEC,
+        help=f'Analysis window in seconds. Must match training clip duration '
+             f'(~{_ICKAN_TRAINED_WINDOW_SEC}s). Shorter windows are heavily zero-padded '
+             f'and degrade accuracy. Default: {_ICKAN_TRAINED_WINDOW_SEC}'
+    )
+    parser.add_argument(
+        '--hop-sec', type=float, default=_ICKAN_TRAINED_WINDOW_SEC / 2,
+        help=f'Step between windows in seconds. Default: {_ICKAN_TRAINED_WINDOW_SEC / 2}'
+    )
+    parser.add_argument(
+        '--confidence', type=float, default=0.2, dest='confidence_threshold',
+        help='Min probability to accept a prediction (0–1). Default: 0.2'
+    )
 
     args = parser.parse_args()
 
