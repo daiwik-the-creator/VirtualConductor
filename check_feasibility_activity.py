@@ -161,8 +161,8 @@ def classify_instruments_ickan(
             segment     = waveform[start_sample:end_sample]
 
             mfcc_tensor = _audio_to_mfcc_tensor(segment, sr).to(device)
-            log_probs   = model(mfcc_tensor)          # [1, num_classes]
-            probs       = torch.softmax(log_probs, dim=-1)[0]
+            log_probs   = model(mfcc_tensor)          # [1, num_classes] — log-softmax output
+            probs       = torch.exp(log_probs)[0]     # exp(log_softmax) = true probabilities
 
             top_prob, top_idx = probs.max(0)
             confidence = top_prob.item()
