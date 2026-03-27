@@ -1,8 +1,6 @@
 import os
 import sys
-import time
 import json
-import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -185,8 +183,12 @@ def classify_instruments_ickan(
     for start_sec, end_sec, inst, _ in predictions:
         raw_intervals[inst].append((start_sec, end_sec))
 
-    def merge_intervals(intervals, gap_tolerance=0.1):
-        """Merge overlapping / near-adjacent intervals."""
+    def merge_intervals(intervals, gap_tolerance):
+        """Merge overlapping / near-adjacent intervals.
+
+        gap_tolerance: two intervals separated by <= this many seconds are
+        merged.  Set to hop_sec so that consecutive detections always join.
+        """
         if not intervals:
             return []
         sorted_ivs = sorted(intervals, key=lambda x: x[0])
@@ -200,7 +202,7 @@ def classify_instruments_ickan(
 
     activity_data = {}
     for inst, intervals in raw_intervals.items():
-        merged = merge_intervals(intervals)
+        merged = merge_intervals(intervals, gap_tolerance=hop_sec)
         if merged:
             activity_data[inst] = merged
 
@@ -222,11 +224,11 @@ def vis_motion_with_activity(motions, activity_data, fps=30, kp_score=None, save
     trace_len = 30
     hand_traces = []
     
-    # Ensure directory exists and the trailing path logic works
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    # Ensure output directory exists
+    os.makedirs(save_path, exist_ok=True)
     video_file = os.path.join(save_path, f"{name}.avi")
-    
-    wirter = cv2.VideoWriter(video_file, 0, cv2.VideoWriter_fourcc(*'XVID'), fps,
+
+    wirter = cv2.VideoWriter(video_file, cv2.VideoWriter_fourcc(*'XVID'), fps,
                              (1 + len(motions) * window, window))
 
     for i in range(len(motions)):
@@ -282,9 +284,9 @@ def generate_video_with_activity(
     ickan_root: str,
     ickan_checkpoint: str,
     activity_path: str = None,
-    window_sec: float = 1.0,
-    hop_sec: float = 0.5,
-    confidence_threshold: float = 0.3,
+    window_sec: float = _ICKAN_TRAINED_WINDOW_SEC,
+    hop_sec: float = _ICKAN_TRAINED_WINDOW_SEC / 2,
+    confidence_threshold: float = 0.2,
 ):
     """Generate a conductor-motion video with instrument-activity overlay.
 
@@ -330,22 +332,23 @@ def generate_video_with_activity(
         print(f'Activity data saved to: {inferred_path}')
 
     # ---- Step 2: generate conductor motion --------------------------------
-    print('Loading Generator model…')
-    G = Generator().cuda()
-    G.load_state_dict(torch.load(model_path))
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    print(f'Loading Generator model (device={device})…')
+    G = Generator().to(device)
+    G.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     G.eval()
-    
+
     name = os.path.basename(audio_path)
     print(f'Extracting Mel spectrogram for {name}')
     feature = extract_mel_feature(audio_path)
     mel = torch.FloatTensor(feature).unsqueeze(0)
-    
+
     print('Generating baseline motion…')
     music_sr = 90
     motion_fps = 30
     motion_len = int(mel.size(1) / (music_sr / motion_fps)) + 1
     motion = np.zeros([motion_len, 13, 2])
-    
+
     global_limit = 60  # minutes
     for split in range(min(global_limit, int(mel.size(1) / 60 / music_sr) + 1)):
         start_idx = split * 60 * music_sr
@@ -357,12 +360,12 @@ def generate_video_with_activity(
             mel_step  = mel[:, start_idx:final_end, :]
             if final_end - start_idx < 5 * music_sr:
                 continue
-                
-        mel_step = mel_step.cuda()
-        noise = torch.randn([1, int(mel_step.size(1) / music_sr), 8]).cuda()
+
+        mel_step = mel_step.to(device)
+        noise = torch.randn([1, int(mel_step.size(1) / music_sr), 8], device=device)
         with torch.no_grad():
             fake_step = G(mel_step, noise).cpu().numpy()[0]
-        
+
         motion_start = split * 60 * motion_fps
         motion[motion_start:motion_start + fake_step.shape[0], :, :] = fake_step
 
@@ -375,18 +378,19 @@ def generate_video_with_activity(
     )
     
     print('Adding audio track…')
-    video = VideoFileClip(temp_video_path)
-    audio = AudioFileClip(audio_path)
-    
-    min_duration = min(video.duration, audio.duration)
-    video = video.subclipped(0, min_duration)
-    audio = audio.subclipped(0, min_duration)
-    
-    video = video.with_audio(audio)
-    
-    final_path = os.path.join(output_dir, 'activity_video_final.mp4')
-    video.write_videofile(final_path, codec='libx264', audio_codec='aac')
-    
+    video_clip = VideoFileClip(temp_video_path)
+    audio_clip = AudioFileClip(audio_path)
+    try:
+        min_duration = min(video_clip.duration, audio_clip.duration)
+        final_clip = video_clip.subclipped(0, min_duration).with_audio(
+            audio_clip.subclipped(0, min_duration)
+        )
+        final_path = os.path.join(output_dir, 'activity_video_final.mp4')
+        final_clip.write_videofile(final_path, codec='libx264', audio_codec='aac')
+    finally:
+        video_clip.close()
+        audio_clip.close()
+
     # Cleanup temp AVI
     try:
         os.remove(temp_video_path)
