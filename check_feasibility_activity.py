@@ -7,7 +7,7 @@ import torch.nn as nn
 import cv2
 import tqdm
 import librosa
-from moviepy import VideoFileClip, AudioFileClip
+from moviepy.editor import VideoFileClip, AudioFileClip
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from models.Generator import Generator
@@ -15,122 +15,112 @@ from ProspectiveCup.utils.music_utils import extract_mel_feature
 from ProspectiveCup.utils.motion_utils import vis_img, smooth_motion
 
 # ---------------------------------------------------------------------------
-# ICKAN Integration
+# PANNs Integration
 # ---------------------------------------------------------------------------
-# NOTE: The ICKAN model is imported lazily inside classify_instruments_ickan()
-#       based on the `ickan_root` argument passed at runtime, so no path is
+# NOTE: The PANNs model is imported lazily inside classify_instruments_panns()
+#       based on the `panns_root` argument passed at runtime, so no path is
 #       hardcoded here.
 
-# Instrument classes – must match the order used during ICKAN training.
-ICKAN_CLASS_NAMES = [
-    'Piano', 'Violin', 'Guitar', 'Cello', 'Saxophone', 'Flute', 'Oboe',
-    'Clarinet', 'Trumpet', 'Trombone', 'French Horn', 'Double Bass',
-    'Harp', 'Harmonica', 'Accordion', 'Organ', 'Marimba', 'Vibraphone',
-    'Celesta', 'Xylophone'
+PANNS_SAMPLE_RATE = 32000
+
+# Orchestral keyword filter ─ fuzzy-matched against AudioSet label strings.
+# This is more robust than exact matching because AudioSet uses compound
+# names (e.g. "Violin, fiddle") and omits some instruments (Oboe, Tuba)
+# as standalone classes.  These keywords cover:
+#   strings: violin/fiddle, cello, double bass, bowed string superclass
+#   woodwinds: flute, clarinet, oboe, bassoon, woodwind superclass
+#   brass: trumpet, french horn, trombone, tuba, brass superclass
+#   keys / perc: piano, electric piano, timpani
+#   ensembles: orchestra, string section
+_ORCHESTRAL_KEYWORDS = [
+    "violin", "viola", "cello", "bass",
+    "flute", "clarinet", "oboe", "bassoon",
+    "woodwind", "bowed string",
+    "trumpet", "horn", "trombone", "tuba",
+    "brass instrument",
+    "piano", "timpani",
+    "orchestra", "string section",
 ]
 
-# MFCC parameters – must match the AudioDataset_MFCC settings used during training.
-ICKAN_SAMPLE_RATE = 22050
-ICKAN_N_MELS      = 64        # n_mfcc
-ICKAN_N_FFT       = 1024
-ICKAN_HOP_LENGTH  = 512
-ICKAN_MAX_LENGTH  = 431       # time-axis length
+
+def _is_orchestral(label: str) -> bool:
+    """Return True if an AudioSet label belongs to an orchestral instrument."""
+    lo = label.lower()
+    return any(kw in lo for kw in _ORCHESTRAL_KEYWORDS)
 
 
-def load_ickan_model(checkpoint_path: str, device: torch.device, ickan_root: str) -> nn.Module:
-    """Load the ICKAN model from a checkpoint file.
+# Cnn14's spectrogram hop_size=320, sr=32000 → 100 spectrogram frames/sec.
+# Cnn14_DecisionLevelMax uses interpolate_ratio=32, which maps segments back
+# to the original spectrogram frame rate (~100 fps).
+_PANNS_FRAME_RATE: float = PANNS_SAMPLE_RATE / 320  # ≈ 100 fps
 
-    Args:
-        checkpoint_path: Path to a ``checkpoint_epoch_N.pth`` file produced by
-            ``train_all_mfcc.py``.
-        device: Torch device to load the weights onto.
-        ickan_root: Absolute path to the ICKAN repo root (the folder that
-            contains the ``models/`` sub-package).  Added to ``sys.path`` so
-            the ICKAN model class can be imported regardless of where the repo
-            lives on the current machine.
 
-    Returns:
-        Loaded, eval-mode ICKAN model.
+def load_panns_model(checkpoint_path: str, device: torch.device, panns_root: str) -> nn.Module:
+    """Load the PANNs Cnn14_DecisionLevelMax model for framewise predictions.
+
+    Cnn14_DecisionLevelMax is the framewise variant of Cnn14. Its weights are
+    compatible (shared conv blocks) with the standard Cnn14 checkpoint, so we
+    load with strict=False to skip the att-block head that exists only in the
+    decision-level variant.
     """
-    # Lazy path injection – only add once.
-    if ickan_root not in sys.path:
-        sys.path.insert(0, ickan_root)
+    if panns_root not in sys.path:
+        sys.path.insert(0, panns_root)
 
-    from models.conv_and_kan import ICKAN  # noqa: E402
+    from pytorch.models import Cnn14_DecisionLevelMax  # noqa: E402
 
-    model = ICKAN().to(device)
+    model = Cnn14_DecisionLevelMax(
+        sample_rate=PANNS_SAMPLE_RATE,
+        window_size=1024,
+        hop_size=320,
+        mel_bins=64,
+        fmin=50,
+        fmax=14000,
+        classes_num=527
+    )
+
     checkpoint = torch.load(checkpoint_path, map_location=device)
-    # Checkpoints saved by train_all_mfcc.py wrap state in a dict.
-    if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
-        model.load_state_dict(checkpoint['model_state_dict'])
-        print(f"  Loaded ICKAN checkpoint from epoch {checkpoint.get('epoch', '?')} "
-              f"(loss={checkpoint.get('loss', '?'):.4f})")
-    else:
-        # Bare state-dict fallback.
-        model.load_state_dict(checkpoint)
-        print("  Loaded ICKAN bare state-dict.")
+    # strict=False: the checkpoint was trained with Cnn14 (no att/fc head),
+    # so any new parameters in DecisionLevelMax stay randomly initialised.
+    missing, unexpected = model.load_state_dict(checkpoint['model'], strict=False)
+    if missing:
+        print(f'  [PANNs] Note – {len(missing)} new parameters not in checkpoint '
+              f'(expected for DecisionLevelMax head).')
+    model.to(device)
     model.eval()
+    # Freeze all parameters: conv backbone is fully loaded from the pretrained
+    # checkpoint; the new DecisionLevelMax head is untrained but only performs
+    # max-pooling over sigmoid frame scores, so no gradients should ever flow.
+    for param in model.parameters():
+        param.requires_grad = False
     return model
 
 
-def _audio_to_mfcc_tensor(waveform: np.ndarray, sr: int) -> torch.Tensor:
-    """Convert a raw waveform into the MFCC tensor expected by ICKAN.
-
-    Returns:
-        FloatTensor of shape ``[1, 1, n_mels, max_length]`` (batch=1, channel=1).
-    """
-    mfcc = librosa.feature.mfcc(
-        y=waveform,
-        sr=sr,
-        n_mfcc=ICKAN_N_MELS,
-        n_fft=ICKAN_N_FFT,
-        hop_length=ICKAN_HOP_LENGTH,
-    )
-    # Normalise (same as AudioDataset_MFCC)
-    mfcc = (mfcc - mfcc.mean()) / (mfcc.std() + 1e-8)
-
-    # Pad or trim to fixed length
-    if mfcc.shape[1] < ICKAN_MAX_LENGTH:
-        pad_width = ICKAN_MAX_LENGTH - mfcc.shape[1]
-        mfcc = np.pad(mfcc, ((0, 0), (0, pad_width)), mode='constant')
-    else:
-        mfcc = mfcc[:, :ICKAN_MAX_LENGTH]
-
-    # Shape: [1, n_mels, max_length] – add batch dim → [1, 1, n_mels, max_length]
-    tensor = torch.from_numpy(mfcc.astype(np.float32)).unsqueeze(0).unsqueeze(0)
-    return tensor
-
-
-# The ICKAN model was trained on clips whose MFCC has ICKAN_MAX_LENGTH=431 frames.
-# Each frame spans HOP_LENGTH/SR = 512/22050 ≈ 23.2 ms, so the full clip is
-# 431 × 23.2 ms ≈ 10 seconds.  Using a shorter window leaves most of the tensor
-# zero-padded and causes the model to predict the same class on every window.
-_ICKAN_TRAINED_WINDOW_SEC: float = round(ICKAN_MAX_LENGTH * ICKAN_HOP_LENGTH / ICKAN_SAMPLE_RATE, 1)  # ≈ 10.0 s
-
-
-def classify_instruments_ickan(
+def classify_instruments_panns(
     audio_path: str,
     checkpoint_path: str,
-    ickan_root: str,
-    window_sec: float = _ICKAN_TRAINED_WINDOW_SEC,
-    hop_sec: float = _ICKAN_TRAINED_WINDOW_SEC / 2,
-    confidence_threshold: float = 0.2,
+    panns_root: str,
+    chunk_sec: float = 30.0,
+    confidence_threshold: float = 0.3,
 ) -> dict:
-    """Classify active instruments across an audio file using the trained ICKAN model.
+    """Classify active orchestral instruments using PANNs framewise predictions.
 
-    The audio is divided into overlapping windows.  For each window, ICKAN
-    predicts the most-likely instrument.  Windows are then merged into
-    continuous activity intervals per instrument.
+    Uses Cnn14_DecisionLevelMax which outputs ``framewise_output`` of shape
+    ``[1, frames, 527]`` at ~100 fps (one prediction per spectrogram frame).
+    The full audio is split into chunks only for GPU memory safety; predictions
+    are concatenated and activity intervals are derived directly from frame
+    indices — no artificial sliding window required.
 
     Args:
         audio_path:           Path to the input audio file (mp3, wav, etc.)
-        checkpoint_path:      Path to the ICKAN checkpoint (``.pth``).
-        window_sec:           Duration (seconds) of each analysis window.
-        hop_sec:              Step between consecutive windows.
-        confidence_threshold: Minimum softmax probability to accept a prediction.
+        checkpoint_path:      Path to the PANNs checkpoint (``.pth``).
+        panns_root:           Path to audioset_tagging_cnn root directory.
+        chunk_sec:            Max chunk length (seconds) fed to the model at once.
+                              Reduce if you run out of VRAM. Default: 30 s.
+        confidence_threshold: Per-frame probability to treat an instrument as
+                              active. Default: 0.3.
 
     Returns:
-        Activity dict compatible with ``generate_video_with_activity``, e.g. ::
+        Activity dict compatible with ``generate_video_with_activity``::
 
             {
                 "Violin": [{"start": 0.0, "end": 2.5}, ...],
@@ -139,74 +129,106 @@ def classify_instruments_ickan(
             }
     """
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f'[ICKAN] Using device: {device}')
+    print(f'[PANNs] Using device: {device}')
 
-    print(f'[ICKAN] Loading model from: {checkpoint_path}')
-    model = load_ickan_model(checkpoint_path, device, ickan_root)
+    print(f'[PANNs] Loading model (Cnn14_DecisionLevelMax) from: {checkpoint_path}')
+    model = load_panns_model(checkpoint_path, device, panns_root)
 
-    print(f'[ICKAN] Loading audio: {audio_path}')
-    waveform, sr = librosa.load(audio_path, sr=ICKAN_SAMPLE_RATE)
+    print(f'[PANNs] Loading audio: {audio_path}')
+    waveform, sr = librosa.load(audio_path, sr=PANNS_SAMPLE_RATE, mono=True)
     total_duration = len(waveform) / sr
-    print(f'[ICKAN] Audio duration: {total_duration:.2f}s  |  SR: {sr}')
+    print(f'[PANNs] Audio duration: {total_duration:.2f}s  |  SR: {sr}')
 
-    window_samples = int(window_sec * sr)
-    hop_samples    = int(hop_sec   * sr)
+    # Load AudioSet class labels
+    labels_file = os.path.join(panns_root, 'metadata', 'class_labels_indices.csv')
+    with open(labels_file, 'r') as f:
+        labels_lines = f.read().splitlines()[1:]
+        all_labels = [line.split(',')[2].strip('"') for line in labels_lines]
 
-    # ---- Sliding-window inference ----------------------------------------
-    # predictions: list of (start_sec, end_sec, class_name, confidence)
-    predictions = []
+    # Pre-compute which AudioSet indices correspond to orchestral instruments
+    orchestral_indices = [
+        i for i, label in enumerate(all_labels)
+        if _is_orchestral(label)
+    ]
+    matched_labels = [all_labels[i] for i in orchestral_indices]
+    print(f'[PANNs] Tracking {len(orchestral_indices)} orchestral-related AudioSet '
+          f'classes: {matched_labels}')
 
-    starts = range(0, len(waveform) - window_samples + 1, hop_samples)
-    print(f'[ICKAN] Running inference over {len(list(starts))} windows '
-          f'(window={window_sec}s, hop={hop_sec}s)…')
+    # ---- Chunk-wise framewise inference -----------------------------------
+    chunk_samples = int(chunk_sec * sr)
+    n_chunks = int(np.ceil(len(waveform) / chunk_samples))
+    print(f'[PANNs] Running framewise inference in {n_chunks} chunk(s) '
+          f'of up to {chunk_sec}s each…')
+
+    # all_frame_probs: [total_frames, 527]
+    all_frame_probs = []
 
     with torch.no_grad():
-        for start_sample in tqdm.tqdm(starts, desc='ICKAN classify'):
-            end_sample  = start_sample + window_samples
-            segment     = waveform[start_sample:end_sample]
+        for i in tqdm.tqdm(range(n_chunks), desc='PANNs framewise'):
+            start_s = i * chunk_samples
+            end_s   = min(start_s + chunk_samples, len(waveform))
+            chunk   = waveform[start_s:end_s]
 
-            mfcc_tensor = _audio_to_mfcc_tensor(segment, sr).to(device)
-            log_probs   = model(mfcc_tensor)          # [1, num_classes] — log-softmax output
-            probs       = torch.exp(log_probs)[0]     # exp(log_softmax) = true probabilities
+            tensor = torch.tensor(chunk).unsqueeze(0).to(device)  # [1, samples]
+            output = model(tensor)
+            # framewise_output: [1, frames, 527] → [frames, 527]
+            frame_probs = output['framewise_output'][0].cpu().numpy()
+            all_frame_probs.append(frame_probs)
 
-            top_prob, top_idx = probs.max(0)
-            confidence = top_prob.item()
-            if confidence >= confidence_threshold:
-                class_name = ICKAN_CLASS_NAMES[top_idx.item()]
-                start_sec  = start_sample / sr
-                end_sec    = end_sample   / sr
-                predictions.append((start_sec, end_sec, class_name, confidence))
+    # Concatenate along time axis → [total_frames, 527]
+    all_frame_probs = np.concatenate(all_frame_probs, axis=0)
+    total_frames = all_frame_probs.shape[0]
+    frame_duration_sec = 1.0 / _PANNS_FRAME_RATE  # ≈ 0.01 s per frame
+    print(f'[PANNs] Total output frames: {total_frames} '
+          f'(≈ {frame_duration_sec*1000:.1f} ms per frame)')
 
-    # ---- Merge consecutive windows into intervals -------------------------
-    # Build per-instrument list of (start, end) pairs and merge overlapping ones.
-    raw_intervals: dict[str, list] = {name: [] for name in ICKAN_CLASS_NAMES}
-    for start_sec, end_sec, inst, _ in predictions:
-        raw_intervals[inst].append((start_sec, end_sec))
+    # ---- Build per-instrument activity from frame-level probabilities ------
+    # For each orchestral class, find frames where prob >= threshold,
+    # then merge consecutive active frames into continuous intervals.
+    def frames_to_intervals(active_frames: np.ndarray,
+                            frame_dur: float,
+                            gap_tolerance_frames: int = 5) -> list:
+        """Convert a sorted array of active frame indices into time intervals.
 
-    def merge_intervals(intervals, gap_tolerance):
-        """Merge overlapping / near-adjacent intervals.
-
-        gap_tolerance: two intervals separated by <= this many seconds are
-        merged.  Set to hop_sec so that consecutive detections always join.
+        Consecutive frames (and gaps up to `gap_tolerance_frames` frames) are
+        merged into a single interval.
         """
-        if not intervals:
+        if len(active_frames) == 0:
             return []
-        sorted_ivs = sorted(intervals, key=lambda x: x[0])
-        merged = [list(sorted_ivs[0])]
-        for s, e in sorted_ivs[1:]:
-            if s <= merged[-1][1] + gap_tolerance:
-                merged[-1][1] = max(merged[-1][1], e)
+        intervals = []
+        start_f = active_frames[0]
+        prev_f  = active_frames[0]
+        for f in active_frames[1:]:
+            if f - prev_f <= gap_tolerance_frames:
+                prev_f = f  # extend current interval
             else:
-                merged.append([s, e])
-        return [{'start': round(s, 3), 'end': round(e, 3)} for s, e in merged]
+                intervals.append({
+                    'start': round(start_f * frame_dur, 3),
+                    'end':   round((prev_f + 1) * frame_dur, 3),
+                })
+                start_f = f
+                prev_f  = f
+        # Close the last interval
+        intervals.append({
+            'start': round(start_f * frame_dur, 3),
+            'end':   round((prev_f + 1) * frame_dur, 3),
+        })
+        return intervals
 
     activity_data = {}
-    for inst, intervals in raw_intervals.items():
-        merged = merge_intervals(intervals, gap_tolerance=hop_sec)
-        if merged:
-            activity_data[inst] = merged
+    for idx in orchestral_indices:
+        class_name = all_labels[idx]
+        probs_for_class = all_frame_probs[:, idx]  # [total_frames]
+        active_frames   = np.where(probs_for_class >= confidence_threshold)[0]
+        intervals = frames_to_intervals(
+            active_frames,
+            frame_dur=frame_duration_sec,
+            gap_tolerance_frames=int(0.5 / frame_duration_sec),  # merge gaps ≤ 0.5 s
+        )
+        if intervals:
+            activity_data[class_name] = intervals
 
-    print(f'[ICKAN] Detected instruments: {list(activity_data.keys())}')
+    print(f'[PANNs] Detected instruments: {list(activity_data.keys())}')
     return activity_data
 
 
@@ -281,32 +303,31 @@ def generate_video_with_activity(
     model_path: str,
     audio_path: str,
     output_dir: str,
-    ickan_root: str,
-    ickan_checkpoint: str,
+    panns_root: str,
+    panns_checkpoint: str,
     activity_path: str = None,
-    window_sec: float = _ICKAN_TRAINED_WINDOW_SEC,
-    hop_sec: float = _ICKAN_TRAINED_WINDOW_SEC / 2,
-    confidence_threshold: float = 0.2,
+    chunk_sec: float = 30.0,
+    confidence_threshold: float = 0.3,
 ):
     """Generate a conductor-motion video with instrument-activity overlay.
 
     Activity data can be supplied either as a pre-computed JSON file
-    (``activity_path``) **or** inferred automatically by the ICKAN model
-    (``ickan_checkpoint``).  If both are provided, the pre-computed JSON takes
+    (``activity_path``) **or** inferred automatically by the PANNs model
+    (``panns_checkpoint``).  If both are provided, the pre-computed JSON takes
     precedence.
 
     Args:
         model_path:            Path to the VirtualConductor Generator checkpoint.
         audio_path:            Path to the input audio file.
         output_dir:            Directory where output files are written.
-        ickan_root:            Path to the ICKAN repo root (folder containing
-                               ``models/conv_and_kan.py``).
-        ickan_checkpoint:      Path to the trained ICKAN ``.pth`` checkpoint.
+        panns_root:            Path to the audioset_tagging_cnn repo root.
+        panns_checkpoint:      Path to the trained PANNs ``.pth`` checkpoint.
         activity_path:         (Optional) Pre-computed activity JSON.  When
-                               supplied, ICKAN inference is skipped.
-        window_sec:            ICKAN sliding-window duration in seconds.
-        hop_sec:               ICKAN sliding-window hop in seconds.
-        confidence_threshold:  Minimum softmax confidence to accept a prediction.
+                               supplied, PANNs inference is skipped.
+        chunk_sec:             Max audio chunk fed to the model at once (seconds).
+                               Reduce if you run out of VRAM. Default: 30 s.
+        confidence_threshold:  Per-frame probability to treat an instrument as
+                               active (0–1). Default: 0.3.
     """
     os.makedirs(output_dir, exist_ok=True)
     
@@ -316,17 +337,16 @@ def generate_video_with_activity(
         with open(activity_path, 'r') as f:
             activity_data = json.load(f)
     else:
-        print('No pre-computed activity JSON found – running ICKAN inference…')
-        activity_data = classify_instruments_ickan(
+        print('No pre-computed activity JSON found – running PANNs inference…')
+        activity_data = classify_instruments_panns(
             audio_path=audio_path,
-            checkpoint_path=ickan_checkpoint,
-            ickan_root=ickan_root,
-            window_sec=window_sec,
-            hop_sec=hop_sec,
+            checkpoint_path=panns_checkpoint,
+            panns_root=panns_root,
+            chunk_sec=chunk_sec,
             confidence_threshold=confidence_threshold,
         )
         # Save so it can be reused / inspected later
-        inferred_path = os.path.join(output_dir, 'activity_ickan.json')
+        inferred_path = os.path.join(output_dir, 'activity_panns.json')
         with open(inferred_path, 'w') as f:
             json.dump(activity_data, f, indent=2)
         print(f'Activity data saved to: {inferred_path}')
@@ -411,20 +431,19 @@ if __name__ == '__main__':
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
     parser = argparse.ArgumentParser(
-        description='Generate a conductor-motion video with ICKAN instrument-activity overlay.'
+        description='Generate a conductor-motion video with PANNs instrument-activity overlay.'
     )
 
     # --- required paths ---
     parser.add_argument(
-        '--ickan-root', required=True,
-        help='Absolute path to the ICKAN repo root '
-             '(the folder that contains models/conv_and_kan.py). '
-             'Example: /home/user/ICKAN/ICKAN'
+        '--panns-root', required=True,
+        help='Absolute path to the audioset_tagging_cnn repo root. '
+             'Example: /home/user/audioset_tagging_cnn'
     )
     parser.add_argument(
-        '--ickan-checkpoint', required=True,
-        help='Path to the trained ICKAN .pth checkpoint file. '
-             'Example: /home/user/ICKAN/ICKAN/checkpoint/ICKAN_mfcc/checkpoint_epoch_10.pth'
+        '--panns-checkpoint', required=True,
+        help='Path to the trained PANNs Cnn14 .pth checkpoint file. '
+             'Example: /home/user/audioset_tagging_cnn/Cnn14_mAP=0.431.pth'
     )
     parser.add_argument(
         '--audio', required=True, dest='audio_path',
@@ -443,23 +462,19 @@ if __name__ == '__main__':
     parser.add_argument(
         '--activity-json', default=None, dest='activity_path',
         help='(Optional) Pre-computed activity JSON. '
-             'When supplied, ICKAN inference is skipped.'
+             'When supplied, PANNs inference is skipped.'
     )
 
-    # --- ICKAN inference tuning ---
+    # --- PANNs inference tuning ---
     parser.add_argument(
-        '--window-sec', type=float, default=_ICKAN_TRAINED_WINDOW_SEC,
-        help=f'Analysis window in seconds. Must match training clip duration '
-             f'(~{_ICKAN_TRAINED_WINDOW_SEC}s). Shorter windows are heavily zero-padded '
-             f'and degrade accuracy. Default: {_ICKAN_TRAINED_WINDOW_SEC}'
+        '--chunk-sec', type=float, default=30.0, dest='chunk_sec',
+        help='Max audio chunk (seconds) processed per model call. '
+             'Reduce if you run out of VRAM. Default: 30.0'
     )
     parser.add_argument(
-        '--hop-sec', type=float, default=_ICKAN_TRAINED_WINDOW_SEC / 2,
-        help=f'Step between windows in seconds. Default: {_ICKAN_TRAINED_WINDOW_SEC / 2}'
-    )
-    parser.add_argument(
-        '--confidence', type=float, default=0.2, dest='confidence_threshold',
-        help='Min probability to accept a prediction (0–1). Default: 0.2'
+        '--confidence', type=float, default=0.3, dest='confidence_threshold',
+        help='Per-frame probability threshold to flag an instrument active '
+             '(0–1). Default: 0.3'
     )
 
     args = parser.parse_args()
@@ -468,10 +483,9 @@ if __name__ == '__main__':
         model_path=args.model_path,
         audio_path=args.audio_path,
         output_dir=args.output_dir,
-        ickan_root=args.ickan_root,
-        ickan_checkpoint=args.ickan_checkpoint,
+        panns_root=args.panns_root,
+        panns_checkpoint=args.panns_checkpoint,
         activity_path=args.activity_path,
-        window_sec=args.window_sec,
-        hop_sec=args.hop_sec,
+        chunk_sec=args.chunk_sec,
         confidence_threshold=args.confidence_threshold,
     )
